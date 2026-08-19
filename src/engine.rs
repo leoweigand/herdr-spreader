@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
 use crate::backend::{BackendError, HerdrBackend, SplitOpts, TabOpts, WorkspaceOpts};
-use crate::config::{SplitDirection, SpreadFile, WaitFor, Workspace};
+use crate::config::{SplitDirection, SpreadFile, WaitFor, Workspace, WorkspaceTarget};
 
 fn resolve_cwd(
     root: Option<&Path>,
@@ -57,6 +57,17 @@ fn wrap_command_with_cwd_and_env(
     }
 }
 
+/// Layer `overlay` on top of `base`, with `overlay` winning on shared keys.
+fn merge_env(
+    base: &BTreeMap<String, String>,
+    overlay: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    base.iter()
+        .chain(overlay.iter())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 fn normalize_path(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
@@ -76,6 +87,12 @@ pub enum PaneHandle {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackendOp {
     CreateWorkspace(WorkspaceOpts),
+    /// Build into the workspace `apply` was invoked from instead of creating
+    /// one. `label` is the layout's `name`, carried for messages only: the
+    /// existing workspace keeps its own label.
+    UseCurrentWorkspace {
+        label: String,
+    },
     RenameFirstTab {
         label: String,
     },
@@ -133,6 +150,12 @@ pub fn execute_plan(plan: &[BackendOp], backend: &mut dyn HerdrBackend) -> Resul
                 ex.tab0_id = Some(c.tab_id);
                 ex.panes.insert(PaneHandle::TabRoot(0), c.root_pane_id);
             }
+            BackendOp::UseCurrentWorkspace { .. } => {
+                ex.workspace_id = Some(backend.current_workspace()?);
+                // The invoking tab is deliberately left alone, so there is no
+                // tab 0 to rename or reuse: every tab is created fresh below.
+                ex.tab0_id = None;
+            }
             BackendOp::RenameFirstTab { label } => {
                 backend.rename_tab(
                     ex.tab0_id
@@ -145,7 +168,7 @@ pub fn execute_plan(plan: &[BackendOp], backend: &mut dyn HerdrBackend) -> Resul
                 let c = backend.create_tab(
                     ex.workspace_id
                         .as_ref()
-                        .expect("CreateTab before CreateWorkspace"),
+                        .expect("CreateTab before CreateWorkspace or UseCurrentWorkspace"),
                     opts,
                 )?;
                 ex.panes.insert(PaneHandle::TabRoot(*index), c.root_pane_id);
@@ -187,6 +210,22 @@ pub fn apply(file: &SpreadFile, backend: &mut dyn HerdrBackend) -> Result<(), En
     execute_plan(&plan_file(file), backend)
 }
 
+/// The operation that settles which workspace a layout's tabs are built in:
+/// either a workspace created for it, or the one `apply` was invoked from.
+fn plan_workspace_root(ws: &Workspace, first_pane_focus: bool) -> BackendOp {
+    match ws.target {
+        WorkspaceTarget::New => BackendOp::CreateWorkspace(WorkspaceOpts {
+            label: ws.name.clone(),
+            cwd: ws.root.clone(),
+            env: ws.env.clone(),
+            focus: ws.focus || first_pane_focus,
+        }),
+        WorkspaceTarget::Current => BackendOp::UseCurrentWorkspace {
+            label: ws.name.clone(),
+        },
+    }
+}
+
 #[must_use]
 pub fn plan_workspace(ws: &Workspace) -> Vec<BackendOp> {
     let first_pane_focus = ws
@@ -195,33 +234,42 @@ pub fn plan_workspace(ws: &Workspace) -> Vec<BackendOp> {
         .and_then(|t| t.panes.first())
         .is_some_and(|p| p.focus);
 
-    let mut ops = Vec::new();
-    ops.push(BackendOp::CreateWorkspace(WorkspaceOpts {
-        label: ws.name.clone(),
-        cwd: ws.root.clone(),
-        env: ws.env.clone(),
-        focus: ws.focus || first_pane_focus,
-    }));
+    // A `current`-mode layout must not touch the tab or the pane `apply` was
+    // invoked from, so it has no root tab to rename and reuse: every tab,
+    // including the first, is created fresh and owns its own root pane.
+    let builds_first_tab = ws.target == WorkspaceTarget::Current;
+
+    let mut ops = vec![plan_workspace_root(ws, first_pane_focus)];
 
     let mut next_split = 1usize;
 
     for (tab_index, tab) in ws.tabs.iter().enumerate() {
         let root_handle = PaneHandle::TabRoot(tab_index);
+        // A tab root created by `tab create` is given the tab's cwd directly;
+        // only a `new`-mode workspace's first tab, whose root pane comes from
+        // `workspace create`, has to `cd` there itself.
+        let tab_root_owns_cwd = builds_first_tab || tab_index > 0;
 
-        if tab_index == 0 {
+        if tab_index == 0 && !builds_first_tab {
             if let Some(label) = &tab.label {
                 ops.push(BackendOp::RenameFirstTab {
                     label: label.clone(),
                 });
             }
         } else {
-            let first_pane_focus = tab.panes.first().is_some_and(|p| p.focus);
+            let tab_first_pane_focus = tab.panes.first().is_some_and(|p| p.focus);
             ops.push(BackendOp::CreateTab {
                 index: tab_index,
                 opts: TabOpts {
                     label: tab.label.clone(),
                     cwd: resolve_cwd(ws.root.as_deref(), tab.cwd.as_deref(), None),
-                    focus: first_pane_focus,
+                    // With no `workspace create` to carry it, a `current`-mode
+                    // layout's workspace-level focus lands on its first tab.
+                    focus: if tab_index == 0 {
+                        ws.focus || tab_first_pane_focus
+                    } else {
+                        tab_first_pane_focus
+                    },
                 },
             });
         }
@@ -252,16 +300,24 @@ pub fn plan_workspace(ws: &Workspace) -> Vec<BackendOp> {
                 new_handle
             };
 
-            let needs_cwd_override = pane.cwd.is_some() || (tab_index == 0 && tab.cwd.is_some());
+            let needs_cwd_override =
+                pane.cwd.is_some() || (!tab_root_owns_cwd && tab.cwd.is_some());
             let resolved_cwd = if pane_index == 0 && needs_cwd_override {
                 resolve_cwd(ws.root.as_deref(), tab.cwd.as_deref(), pane.cwd.as_deref())
             } else {
                 None
             };
+            // `workspace create --env` gives a `new`-mode layout's first pane
+            // the workspace env; a `current`-mode layout's first pane exports it
+            // alongside its own env instead.
+            let workspace_env =
+                (pane_index == 0 && tab_index == 0 && builds_first_tab && !ws.env.is_empty())
+                    .then(|| merge_env(&ws.env, &pane.env));
+            let root_pane_env = workspace_env.as_ref().unwrap_or(&pane.env);
 
             if let Some(command) = &pane.command {
                 let command_to_run = if pane_index == 0 {
-                    wrap_command_with_cwd_and_env(command, resolved_cwd.as_deref(), &pane.env)
+                    wrap_command_with_cwd_and_env(command, resolved_cwd.as_deref(), root_pane_env)
                 } else {
                     command.clone()
                 };
@@ -276,7 +332,7 @@ pub fn plan_workspace(ws: &Workspace) -> Vec<BackendOp> {
                     });
                 }
             } else if pane_index == 0
-                && let Some(prefix) = cwd_env_prefix(resolved_cwd.as_deref(), &pane.env)
+                && let Some(prefix) = cwd_env_prefix(resolved_cwd.as_deref(), root_pane_env)
             {
                 ops.push(BackendOp::Run {
                     pane: pane_handle.clone(),
@@ -313,6 +369,9 @@ pub fn render_op(op: &BackendOp) -> String {
             } else {
                 " --no-focus"
             });
+        }
+        BackendOp::UseCurrentWorkspace { label } => {
+            write!(s, "use current workspace (layout {})", shell_quote(label)).unwrap();
         }
         BackendOp::RenameFirstTab { label } => {
             write!(s, "tab rename --label {}", shell_quote(label)).unwrap();
@@ -386,7 +445,9 @@ mod tests {
     use crate::backend::{
         BackendError, HerdrBackend, SplitOpts, TabCreated, TabOpts, WorkspaceCreated, WorkspaceOpts,
     };
-    use crate::config::{Pane, SplitDirection, SpreadFile, Tab, WaitFor, Workspace};
+    use crate::config::{
+        Pane, SplitDirection, SpreadFile, Tab, WaitFor, Workspace, WorkspaceTarget,
+    };
     use crate::engine;
 
     #[derive(Default)]
@@ -410,6 +471,12 @@ mod tests {
                 tab_id: "w1:t1".into(),
                 root_pane_id: "w1:p1".into(),
             })
+        }
+
+        fn current_workspace(&mut self) -> Result<String, BackendError> {
+            self.log.push("current_workspace".to_string());
+            self.next_pane = 2;
+            Ok("wCur".to_string())
         }
 
         fn rename_tab(&mut self, tab_id: &str, label: &str) -> Result<(), BackendError> {
@@ -638,6 +705,37 @@ mod tests {
                     "create_workspace label=demo focus=false".to_string(),
                     "run w1:p1 watch".to_string(),
                     "wait_output w1:p1 pattern=ready".to_string(),
+                ]
+            );
+        }
+
+        #[test]
+        fn should_resolve_the_current_workspace_id_and_thread_it_into_every_create_tab() {
+            let plan = vec![
+                BackendOp::UseCurrentWorkspace {
+                    label: "demo".into(),
+                },
+                BackendOp::CreateTab {
+                    index: 0,
+                    opts: TabOpts {
+                        label: Some("editor".into()),
+                        cwd: None,
+                        focus: false,
+                    },
+                },
+                BackendOp::Run {
+                    pane: PaneHandle::TabRoot(0),
+                    command: "nvim".into(),
+                },
+            ];
+            let mut rec = RecordingBackend::default();
+            engine::execute_plan(&plan, &mut rec).unwrap();
+            assert_eq!(
+                rec.log,
+                vec![
+                    "current_workspace".to_string(),
+                    "create_tab ws=wCur label=Some(\"editor\") cwd=None".to_string(),
+                    "run wCur:p2 nvim".to_string(),
                 ]
             );
         }
@@ -1622,6 +1720,339 @@ mod tests {
             );
         }
 
+        fn current_mode_workspace(tabs: Vec<Tab>) -> Workspace {
+            Workspace {
+                name: "hub-dev".to_string(),
+                root: Some(PathBuf::from("/work/hub")),
+                target: WorkspaceTarget::Current,
+                tabs,
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn should_create_every_tab_and_skip_workspace_creation_when_target_is_current() {
+            let ws = current_mode_workspace(vec![
+                Tab {
+                    label: Some("editor".to_string()),
+                    panes: vec![Pane {
+                        command: Some("nvim".to_string()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                Tab {
+                    label: Some("server".to_string()),
+                    panes: vec![Pane {
+                        command: Some("cargo run".to_string()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ]);
+
+            let plan = engine::plan_workspace(&ws);
+
+            assert_eq!(
+                plan,
+                vec![
+                    BackendOp::UseCurrentWorkspace {
+                        label: "hub-dev".to_string(),
+                    },
+                    BackendOp::CreateTab {
+                        index: 0,
+                        opts: TabOpts {
+                            label: Some("editor".to_string()),
+                            cwd: Some(PathBuf::from("/work/hub")),
+                            focus: false,
+                        },
+                    },
+                    BackendOp::Run {
+                        pane: PaneHandle::TabRoot(0),
+                        command: "nvim".to_string(),
+                    },
+                    BackendOp::CreateTab {
+                        index: 1,
+                        opts: TabOpts {
+                            label: Some("server".to_string()),
+                            cwd: Some(PathBuf::from("/work/hub")),
+                            focus: false,
+                        },
+                    },
+                    BackendOp::Run {
+                        pane: PaneHandle::TabRoot(1),
+                        command: "cargo run".to_string(),
+                    },
+                ]
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|op| matches!(op, BackendOp::CreateWorkspace(_))),
+                "a current-mode layout must never create a workspace"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|op| matches!(op, BackendOp::RenameFirstTab { .. })),
+                "a current-mode layout must never rename the invoking tab"
+            );
+        }
+
+        #[test]
+        fn should_produce_the_same_plan_whether_target_new_is_written_out_or_left_default() {
+            let tabs = vec![Tab {
+                label: Some("editor".to_string()),
+                cwd: Some(PathBuf::from("./src")),
+                panes: vec![
+                    Pane {
+                        command: Some("nvim".to_string()),
+                        ..Default::default()
+                    },
+                    Pane {
+                        command: Some("cargo watch -x test".to_string()),
+                        split: SplitDirection::Down,
+                        ..Default::default()
+                    },
+                ],
+            }];
+            let default_target = Workspace {
+                name: "demo".to_string(),
+                root: Some(PathBuf::from("/work/hub")),
+                tabs: tabs.clone(),
+                ..Default::default()
+            };
+            let explicit_new = Workspace {
+                target: WorkspaceTarget::New,
+                ..default_target.clone()
+            };
+
+            assert_eq!(
+                engine::plan_workspace(&default_target),
+                engine::plan_workspace(&explicit_new)
+            );
+            assert_eq!(
+                engine::plan_workspace(&default_target)[0],
+                BackendOp::CreateWorkspace(WorkspaceOpts {
+                    label: "demo".to_string(),
+                    cwd: Some(PathBuf::from("/work/hub")),
+                    env: BTreeMap::new(),
+                    focus: false,
+                })
+            );
+        }
+
+        #[test]
+        fn should_focus_the_first_created_tab_when_its_first_pane_is_focused_in_current_mode() {
+            let ws = current_mode_workspace(vec![
+                Tab {
+                    panes: vec![Pane {
+                        command: Some("nvim".to_string()),
+                        focus: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                Tab {
+                    panes: vec![Pane {
+                        command: Some("cargo run".to_string()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ]);
+
+            let plan = engine::plan_workspace(&ws);
+
+            let focus_flags: Vec<bool> = plan
+                .iter()
+                .filter_map(|op| match op {
+                    BackendOp::CreateTab { opts, .. } => Some(opts.focus),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(focus_flags, vec![true, false]);
+        }
+
+        #[test]
+        fn should_focus_the_first_created_tab_when_a_current_mode_workspace_is_marked_focus() {
+            let ws = Workspace {
+                focus: true,
+                ..current_mode_workspace(vec![Tab {
+                    panes: vec![Pane {
+                        command: Some("nvim".to_string()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }])
+            };
+
+            let plan = engine::plan_workspace(&ws);
+
+            assert!(matches!(
+                &plan[1],
+                BackendOp::CreateTab { opts, .. } if opts.focus
+            ));
+        }
+
+        #[test]
+        fn should_preserve_the_invoking_focus_when_nothing_is_marked_in_current_mode() {
+            let ws = current_mode_workspace(vec![Tab {
+                panes: vec![
+                    Pane {
+                        command: Some("nvim".to_string()),
+                        ..Default::default()
+                    },
+                    Pane {
+                        command: Some("lazygit".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }]);
+
+            let plan = engine::plan_workspace(&ws);
+
+            assert!(
+                plan.iter().all(|op| match op {
+                    BackendOp::CreateTab { opts, .. } => !opts.focus,
+                    BackendOp::SplitPane { opts, .. } => !opts.focus,
+                    _ => true,
+                }),
+                "every creating operation must ask for --no-focus: {plan:?}"
+            );
+        }
+
+        #[test]
+        fn should_focus_a_marked_split_pane_in_current_mode() {
+            let ws = current_mode_workspace(vec![Tab {
+                panes: vec![
+                    Pane {
+                        command: Some("nvim".to_string()),
+                        ..Default::default()
+                    },
+                    Pane {
+                        command: Some("lazygit".to_string()),
+                        focus: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }]);
+
+            let plan = engine::plan_workspace(&ws);
+
+            assert_eq!(
+                plan,
+                vec![
+                    BackendOp::UseCurrentWorkspace {
+                        label: "hub-dev".to_string(),
+                    },
+                    BackendOp::CreateTab {
+                        index: 0,
+                        opts: TabOpts {
+                            label: None,
+                            cwd: Some(PathBuf::from("/work/hub")),
+                            focus: false,
+                        },
+                    },
+                    BackendOp::Run {
+                        pane: PaneHandle::TabRoot(0),
+                        command: "nvim".to_string(),
+                    },
+                    BackendOp::SplitPane {
+                        from: PaneHandle::TabRoot(0),
+                        into: PaneHandle::Split(1),
+                        opts: SplitOpts {
+                            direction: SplitDirection::Right,
+                            ratio: None,
+                            cwd: Some(PathBuf::from("/work/hub")),
+                            env: BTreeMap::new(),
+                            focus: true,
+                        },
+                    },
+                    BackendOp::Run {
+                        pane: PaneHandle::Split(1),
+                        command: "lazygit".to_string(),
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn should_give_the_first_tab_its_own_cwd_instead_of_a_cd_prefix_in_current_mode() {
+            let ws = current_mode_workspace(vec![Tab {
+                label: Some("editor".to_string()),
+                cwd: Some(PathBuf::from("./src")),
+                panes: vec![Pane {
+                    command: Some("nvim".to_string()),
+                    ..Default::default()
+                }],
+            }]);
+
+            let plan = engine::plan_workspace(&ws);
+
+            assert_eq!(
+                plan,
+                vec![
+                    BackendOp::UseCurrentWorkspace {
+                        label: "hub-dev".to_string(),
+                    },
+                    BackendOp::CreateTab {
+                        index: 0,
+                        opts: TabOpts {
+                            label: Some("editor".to_string()),
+                            cwd: Some(PathBuf::from("/work/hub/src")),
+                            focus: false,
+                        },
+                    },
+                    BackendOp::Run {
+                        pane: PaneHandle::TabRoot(0),
+                        command: "nvim".to_string(),
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn should_export_workspace_env_on_the_first_tab_root_pane_in_current_mode() {
+            let mut env = BTreeMap::new();
+            env.insert("NODE_ENV".to_string(), "development".to_string());
+            let ws = Workspace {
+                env,
+                ..current_mode_workspace(vec![
+                    Tab {
+                        panes: vec![Pane {
+                            command: Some("nvim".to_string()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    Tab {
+                        panes: vec![Pane {
+                            command: Some("cargo run".to_string()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ])
+            };
+
+            let plan = engine::plan_workspace(&ws);
+
+            let commands: Vec<&str> = plan
+                .iter()
+                .filter_map(|op| match op {
+                    BackendOp::Run { command, .. } => Some(command.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                commands,
+                vec!["export NODE_ENV='development' && nvim", "cargo run"]
+            );
+        }
+
         #[test]
         fn should_emit_only_create_workspace_when_workspace_has_no_tabs() {
             let ws = Workspace {
@@ -1670,6 +2101,16 @@ mod tests {
                     focus: false,
                 })),
                 "workspace create --label 'minimal' --no-focus"
+            );
+        }
+
+        #[test]
+        fn should_render_use_current_workspace_as_human_readable_line() {
+            assert_eq!(
+                render_op(&BackendOp::UseCurrentWorkspace {
+                    label: "hub-dev".into(),
+                }),
+                "use current workspace (layout 'hub-dev')"
             );
         }
 

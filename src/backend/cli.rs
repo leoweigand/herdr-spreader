@@ -226,6 +226,34 @@ pub(crate) fn parse_pane_cwd(json: &str) -> Result<Option<PathBuf>, BackendError
     Ok(body.pane.foreground_cwd.map(PathBuf::from))
 }
 
+pub(crate) fn snapshot_args() -> Vec<String> {
+    vec!["api".to_string(), "snapshot".to_string()]
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapshotBody {
+    snapshot: FocusedWorkspaceInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct FocusedWorkspaceInfo {
+    #[serde(default)]
+    focused_workspace_id: Option<String>,
+}
+
+pub(crate) fn parse_focused_workspace(json: &str) -> Result<Option<String>, BackendError> {
+    let body: SnapshotBody = parse_envelope(json)?;
+    Ok(non_empty_id(body.snapshot.focused_workspace_id.as_deref()))
+}
+
+/// Normalise a workspace id read from the environment: a missing, empty, or
+/// whitespace-only value is the same as not having one.
+pub(crate) fn non_empty_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+
 const DEFAULT_HERDR_BIN: &str = "herdr";
 
 /// Strategy used to focus a pane.
@@ -253,12 +281,29 @@ pub(crate) fn choose_focus_strategy(socket_path: Option<&str>) -> FocusStrategy 
 pub struct CliBackend {
     bin: PathBuf,
     socket_path: Option<PathBuf>,
+    current_workspace_id: Option<String>,
 }
 
 impl CliBackend {
     #[must_use]
     pub fn new(bin: PathBuf, socket_path: Option<PathBuf>) -> Self {
-        Self { bin, socket_path }
+        Self {
+            bin,
+            socket_path,
+            current_workspace_id: None,
+        }
+    }
+
+    /// Seed the id of the workspace `apply` was invoked from, as herdr reports
+    /// it in `HERDR_WORKSPACE_ID` for every pane it starts. When absent,
+    /// [`HerdrBackend::current_workspace`] falls back to asking herdr for the
+    /// focused workspace.
+    #[must_use]
+    pub fn with_current_workspace_id(self, workspace_id: Option<&str>) -> Self {
+        Self {
+            current_workspace_id: non_empty_id(workspace_id),
+            ..self
+        }
     }
 
     pub fn resolve_bin(env: &BTreeMap<String, String>) -> PathBuf {
@@ -375,10 +420,34 @@ fn focus_pane_via_socket(_pane_id: &str, _socket_path: &Path) -> Result<(), Back
     })
 }
 
+const NO_CURRENT_WORKSPACE: &str = concat!(
+    "cannot determine the current workspace for a `target: current` layout: ",
+    "HERDR_WORKSPACE_ID is unset and herdr reports no focused workspace. ",
+    "Run apply from inside a herdr pane, or use `target: new`"
+);
+
 impl HerdrBackend for CliBackend {
     fn create_workspace(&mut self, opts: &WorkspaceOpts) -> Result<WorkspaceCreated, BackendError> {
         let stdout = self.exec(&workspace_create_args(opts))?;
         parse_workspace_created(&stdout)
+    }
+
+    fn current_workspace(&mut self) -> Result<String, BackendError> {
+        if let Some(workspace_id) = &self.current_workspace_id {
+            return Ok(workspace_id.clone());
+        }
+        let focused = self
+            .exec(&snapshot_args())
+            .and_then(|stdout| parse_focused_workspace(&stdout));
+        match focused {
+            Ok(Some(workspace_id)) => Ok(workspace_id),
+            Ok(None) => Err(BackendError::Herdr {
+                message: NO_CURRENT_WORKSPACE.to_string(),
+            }),
+            Err(source) => Err(BackendError::Herdr {
+                message: format!("{NO_CURRENT_WORKSPACE} ({source})"),
+            }),
+        }
     }
 
     fn rename_tab(&mut self, tab_id: &str, label: &str) -> Result<(), BackendError> {
@@ -628,6 +697,77 @@ mod tests {
         let cwd = backend.query_pane_cwd("wA:p1");
 
         assert_eq!(cwd, None);
+    }
+
+    #[test]
+    fn should_build_api_snapshot_argv() {
+        let args = snapshot_args();
+
+        assert_eq!(args, vec!["api", "snapshot"]);
+    }
+
+    #[test]
+    fn should_extract_focused_workspace_id_when_parsing_snapshot_response() {
+        let json = r#"{"id":"cli:api:snapshot","result":{"type":"snapshot","snapshot":{
+          "focused_workspace_id":"w8","focused_tab_id":"w8:t1","focused_pane_id":"w8:p1",
+          "workspaces":[],"tabs":[],"panes":[],"protocol":20,"version":"0.8.0"}}}"#;
+
+        let workspace_id = parse_focused_workspace(json).unwrap();
+
+        assert_eq!(workspace_id, Some("w8".to_string()));
+    }
+
+    #[test]
+    fn should_return_none_when_snapshot_response_has_no_focused_workspace() {
+        let json = r#"{"result":{"type":"snapshot","snapshot":{"focused_workspace_id":null}}}"#;
+
+        let workspace_id = parse_focused_workspace(json).unwrap();
+
+        assert_eq!(workspace_id, None);
+    }
+
+    #[test]
+    fn should_treat_missing_empty_and_blank_workspace_ids_as_absent() {
+        assert_eq!(non_empty_id(None), None);
+        assert_eq!(non_empty_id(Some("")), None);
+        assert_eq!(non_empty_id(Some("   ")), None);
+        assert_eq!(non_empty_id(Some(" w8 ")), Some("w8".to_string()));
+    }
+
+    #[test]
+    fn should_resolve_current_workspace_from_env_id_without_spawning_herdr() {
+        let mut backend = CliBackend::new(PathBuf::from("/no/such/herdr-binary-xyz"), None)
+            .with_current_workspace_id(Some("w8"));
+
+        let workspace_id = backend.current_workspace().unwrap();
+
+        assert_eq!(workspace_id, "w8");
+    }
+
+    #[test]
+    fn should_not_accept_an_empty_env_workspace_id_as_the_current_workspace() {
+        let mut backend = CliBackend::new(PathBuf::from("/no/such/herdr-binary-xyz"), None)
+            .with_current_workspace_id(Some("  "));
+
+        let err = backend.current_workspace().unwrap_err();
+
+        let BackendError::Herdr { message } = &err else {
+            panic!("expected Herdr error, got {err:?}")
+        };
+        assert!(message.contains("HERDR_WORKSPACE_ID"));
+    }
+
+    #[test]
+    fn should_return_actionable_error_when_no_env_id_and_snapshot_is_unavailable() {
+        let mut backend = CliBackend::new(PathBuf::from("/no/such/herdr-binary-xyz"), None);
+
+        let err = backend.current_workspace().unwrap_err();
+
+        let BackendError::Herdr { message } = &err else {
+            panic!("expected Herdr error, got {err:?}")
+        };
+        assert!(message.contains("HERDR_WORKSPACE_ID"));
+        assert!(message.contains("target: new"));
     }
 
     #[test]

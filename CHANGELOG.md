@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- *(config)* add `target: current` to apply a layout into the workspace `apply`
+  was invoked from instead of creating a new one, leaving its label, its
+  existing tabs, and the invoking pane untouched
+
 ## [0.2.1](https://github.com/yuk1ty/herdr-spreader/compare/v0.2.0...v0.2.1) - 2026-08-16
 
 ### Fixed

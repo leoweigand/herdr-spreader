@@ -17,6 +17,20 @@ pub struct Workspace {
     pub tabs: Vec<Tab>,
     #[serde(default)]
     pub focus: bool,
+    #[serde(default)]
+    pub target: WorkspaceTarget,
+}
+
+/// Where a workspace's tabs and panes are built.
+#[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceTarget {
+    /// Create a new workspace labelled after the workspace's `name`.
+    #[default]
+    New,
+    /// Build into the workspace `apply` was invoked from, leaving its label,
+    /// its existing tabs, and the invoking pane untouched.
+    Current,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -211,6 +225,7 @@ fn resolve_workspace_paths(
             })
             .collect(),
         focus: ws.focus,
+        target: ws.target,
     }
 }
 
@@ -289,6 +304,53 @@ workspaces:
 
         assert!(!file.workspaces[0].focus);
         assert!(file.workspaces[1].focus);
+    }
+
+    #[test]
+    fn should_default_workspace_target_to_new_when_the_key_is_absent() {
+        let yaml = r"
+workspaces:
+  - name: demo
+";
+
+        let file = SpreadFile::from_str(yaml).unwrap();
+
+        assert_eq!(file.workspaces[0].target, WorkspaceTarget::New);
+    }
+
+    #[test]
+    fn should_parse_workspace_target_new_and_current() {
+        let yaml = r"
+workspaces:
+  - name: fresh
+    target: new
+  - name: here
+    target: current
+";
+
+        let file = SpreadFile::from_str(yaml).unwrap();
+
+        assert_eq!(file.workspaces[0].target, WorkspaceTarget::New);
+        assert_eq!(file.workspaces[1].target, WorkspaceTarget::Current);
+    }
+
+    #[test]
+    fn should_reject_config_given_unknown_workspace_target() {
+        let yaml = r"
+workspaces:
+  - name: demo
+    target: reuse
+";
+
+        let result = SpreadFile::from_str(yaml);
+
+        let err = result.unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("reuse"), "expected 'reuse' in '{message}'");
+        assert!(
+            message.contains("current"),
+            "error should list the accepted values, got '{message}'"
+        );
     }
 
     #[test]
@@ -741,6 +803,19 @@ workspaces:
             Some(PathBuf::from("./inner"))
         );
         assert_eq!(resolved.tabs[0].cwd, Some(PathBuf::from("./src")));
+    }
+
+    #[test]
+    fn should_carry_workspace_target_through_path_resolution() {
+        let ws = Workspace {
+            name: "demo".to_string(),
+            target: WorkspaceTarget::Current,
+            ..Default::default()
+        };
+
+        let resolved = resolve_workspace_paths(&ws, &BTreeMap::new(), Path::new("/cwd"));
+
+        assert_eq!(resolved.target, WorkspaceTarget::Current);
     }
 
     #[test]

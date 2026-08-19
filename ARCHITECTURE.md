@@ -73,6 +73,23 @@ The one wrinkle: `herdr workspace create` and `herdr tab create` don't just crea
 - **A tab's first pane** (`pane_index == 0`) is never created directly — it's the root pane that came back from `create_workspace` (for the first tab) or `create_tab` (for every other tab). There is no `HerdrBackend::create_first_pane` call; it already exists.
 - **Every other pane** is created by `split_pane`, splitting off the previous pane in the tab.
 
+### `target: new` vs. `target: current`
+
+Each workspace's `target` (`config::WorkspaceTarget`, defaulting to `New`) decides the plan's first op, and `plan_workspace_root` is the whole of that decision:
+
+- **`New`** emits `BackendOp::CreateWorkspace`, exactly as before this option existed.
+- **`Current`** emits `BackendOp::UseCurrentWorkspace { label }`. No workspace is created and none is renamed; `label` is the layout's `name`, carried for dry-run output and messages only.
+
+`Current` mode changes three things inside the tab loop, all for the same reason — *the tab and pane that invoked `apply` must not be touched*, since somebody (or some agent) is sitting in that pane:
+
+1. **No `RenameFirstTab`, and no reuse of a pre-existing root pane.** Every tab is created by `create_tab`, including tab 0, so `PaneHandle::TabRoot(0)` gets its pane id from that tab's own `CreateTab` response instead of from `CreateWorkspace`.
+2. **Tab 0 no longer needs a `cd` prefix for `tab.cwd`.** Its root pane now comes from a `create_tab` call, which takes a `cwd` directly — so the `cwd_env_prefix` workaround is only needed for a `New`-mode tab 0 (`tab_root_owns_cwd`).
+3. **The workspace-level `env` moves into the prefix.** With no `workspace create --env` to carry it, the workspace env is merged into the first tab's root pane `export …` prefix (pane-level keys win), keeping it on the same pane it lands on in `New` mode.
+
+Focus is unchanged in spirit: the creating operation of the pane marked `focus: true` gets `--focus`, and a `Current`-mode workspace's own `focus: true` lands on its first `CreateTab` (the closest analogue of `create_workspace --focus`). If nothing in the file is marked, every operation asks for `--no-focus` and the invoking pane keeps focus.
+
+Resolving *which* workspace is current is deliberately not part of the plan: it is an Action, `HerdrBackend::current_workspace`, called by `execute_plan` when it reaches `UseCurrentWorkspace`. That keeps `plan_workspace` a pure Calculation and is why `--dry-run` can print a `current`-mode plan outside any herdr session.
+
 This asymmetry matters because `create_workspace`, `create_tab`, and `split_pane` each accept a `cwd`/`env` at creation time — but a first pane, having no creation call of its own, has no way to receive a pane-specific `cwd` or `env` through the API. The fix (after several review rounds got this wrong — see [History of the cwd/env bug](#history-of-the-cwden-bug)) is: when a first pane needs a `cwd` or `env` beyond what its workspace/tab baseline already gives it, `engine.rs` prefixes its `run` command with a shell snippet:
 
 ```
@@ -143,7 +160,7 @@ If you're touching path resolution, add a test for the *specific* combination yo
 
 ## `backend/`: the seam between logic and I/O
 
-`backend/mod.rs` defines `HerdrBackend` — one method per herdr operation the engine needs (`create_workspace`, `create_tab`, `split_pane`, `run`, `wait_output`, `focus_pane`, `rename_tab`), plus the `*Opts`/`*Created` structs passed to and returned from them. This trait is the entire contract between "what layout to build" (`engine.rs`) and "how to actually build it" (`backend/cli.rs`).
+`backend/mod.rs` defines `HerdrBackend` — one method per herdr operation the engine needs (`create_workspace`, `current_workspace`, `create_tab`, `split_pane`, `run`, `wait_output`, `focus_pane`, `rename_tab`), plus the `*Opts`/`*Created` structs passed to and returned from them. This trait is the entire contract between "what layout to build" (`engine.rs`) and "how to actually build it" (`backend/cli.rs`).
 
 `backend/cli.rs` implements that trait by shelling out to the `herdr` binary and parsing its JSON stdout. Internally it's split into two halves on purpose:
 
@@ -151,6 +168,8 @@ If you're touching path resolution, add a test for the *specific* combination yo
 - **`CliBackend`** itself — the thin `impl HerdrBackend` that calls those pure functions and then actually runs `std::process::Command`. It's spawned via an argv array (`Command::args`, never a shell string), so there's no shell-injection surface at the herdr-invocation boundary — the only place shell syntax appears is inside the *pane's own command string*, which is sent to that pane's interactive shell via `herdr pane run`, exactly as if the user had typed it themselves.
 
 `CliBackend::resolve_bin` picks the `herdr` binary to spawn: `$HERDR_BIN_PATH` if set (mainly for tests), otherwise `herdr` on `$PATH`.
+
+`CliBackend::current_workspace` is the one method that answers from the environment before it answers from herdr: `main.rs` seeds it with `$HERDR_WORKSPACE_ID` (`with_current_workspace_id`), which herdr sets in every pane it starts, and only when that is missing or blank does it spawn `herdr api snapshot` and read `focused_workspace_id`. If neither yields a workspace it fails with a message naming both, rather than guessing — unlike `query_pane_cwd`, there is no sensible fallback for "which workspace am I in".
 
 ## Testing strategy
 

@@ -20,6 +20,12 @@
 //! create` call, and focus is applied via `--focus` on `workspace create`
 //! (since `demo2` sets workspace-level `focus: true` and the first workspace
 //! sets pane-level `focus: true` on its first pane).
+//!
+//! A second fixture covers `target: current`: the layout is built into the
+//! workspace `apply` was invoked from, so the log must contain no `workspace
+//! create` and no `tab rename`, and every tab (including the first) must be
+//! created against the resolved workspace id — either the one herdr puts in
+//! `HERDR_WORKSPACE_ID`, or the focused workspace from `herdr api snapshot`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,7 +33,9 @@ use std::sync::Mutex;
 
 use herdr_spreader::backend::cli::CliBackend;
 use herdr_spreader::backend::{SplitOpts, TabOpts, WorkspaceOpts};
-use herdr_spreader::config::{Pane, SplitDirection, SpreadFile, Tab, WaitFor, Workspace};
+use herdr_spreader::config::{
+    Pane, SplitDirection, SpreadFile, Tab, WaitFor, Workspace, WorkspaceTarget,
+};
 use herdr_spreader::engine::{self, BackendOp, PaneHandle};
 
 /// Serialises integration tests that write to the process-global
@@ -296,6 +304,136 @@ fn should_produce_expected_plan_for_second_pane_focus_fixture_before_execution()
         BackendOp::Run {
             pane: PaneHandle::Split(1),
             command: "lazygit".into(),
+        },
+    ];
+    assert_eq!(plan, expected);
+}
+
+fn current_workspace_log_path(suffix: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("fake_herdr_log_current_{suffix}.txt"))
+}
+
+fn build_current_workspace_spread_file() -> SpreadFile {
+    SpreadFile {
+        workspaces: vec![Workspace {
+            name: "hub-dev".to_string(),
+            target: WorkspaceTarget::Current,
+            tabs: vec![
+                Tab {
+                    label: Some("editor".to_string()),
+                    cwd: None,
+                    panes: vec![Pane {
+                        command: Some("nvim".to_string()),
+                        ..Default::default()
+                    }],
+                },
+                Tab {
+                    label: Some("server".to_string()),
+                    cwd: None,
+                    panes: vec![Pane {
+                        command: Some("cargo run".to_string()),
+                        ..Default::default()
+                    }],
+                },
+            ],
+            ..Default::default()
+        }],
+    }
+}
+
+#[test]
+fn should_build_into_the_focused_workspace_from_a_snapshot_when_no_env_id_is_set() {
+    let _lock = FAKE_HERDR_LOCK.lock().unwrap();
+    let log_path = current_workspace_log_path("snapshot");
+    let _ = std::fs::remove_file(&log_path);
+
+    unsafe {
+        std::env::set_var("FAKE_HERDR_LOG", &log_path);
+    }
+
+    let file = build_current_workspace_spread_file();
+    let mut backend = CliBackend::new(fake_herdr_path(), None);
+
+    engine::apply(&file, &mut backend).expect("apply against fake herdr should succeed");
+
+    let log_contents = std::fs::read_to_string(&log_path).expect("fake herdr log should exist");
+    let logged_lines: Vec<&str> = log_contents.lines().collect();
+
+    let expected_lines = vec![
+        "api snapshot",
+        "tab create --workspace wA --label editor --no-focus",
+        "pane run wA:p2 nvim",
+        "tab create --workspace wA --label server --no-focus",
+        "pane run wA:p3 cargo run",
+    ];
+
+    assert_eq!(logged_lines, expected_lines);
+
+    let _ = std::fs::remove_file(&log_path);
+}
+
+#[test]
+fn should_build_into_the_env_provided_workspace_without_asking_for_a_snapshot() {
+    let _lock = FAKE_HERDR_LOCK.lock().unwrap();
+    let log_path = current_workspace_log_path("env");
+    let _ = std::fs::remove_file(&log_path);
+
+    unsafe {
+        std::env::set_var("FAKE_HERDR_LOG", &log_path);
+    }
+
+    let file = build_current_workspace_spread_file();
+    let mut backend =
+        CliBackend::new(fake_herdr_path(), None).with_current_workspace_id(Some("wZ"));
+
+    engine::apply(&file, &mut backend).expect("apply against fake herdr should succeed");
+
+    let log_contents = std::fs::read_to_string(&log_path).expect("fake herdr log should exist");
+    let logged_lines: Vec<&str> = log_contents.lines().collect();
+
+    let expected_lines = vec![
+        "tab create --workspace wZ --label editor --no-focus",
+        "pane run wZ:p2 nvim",
+        "tab create --workspace wZ --label server --no-focus",
+        "pane run wZ:p3 cargo run",
+    ];
+
+    assert_eq!(logged_lines, expected_lines);
+
+    let _ = std::fs::remove_file(&log_path);
+}
+
+#[test]
+fn should_produce_expected_plan_for_current_workspace_fixture_before_execution() {
+    let file = build_current_workspace_spread_file();
+    let plan = engine::plan_file(&file);
+    let expected: Vec<BackendOp> = vec![
+        BackendOp::UseCurrentWorkspace {
+            label: "hub-dev".into(),
+        },
+        BackendOp::CreateTab {
+            index: 0,
+            opts: TabOpts {
+                label: Some("editor".into()),
+                cwd: None,
+                focus: false,
+            },
+        },
+        BackendOp::Run {
+            pane: PaneHandle::TabRoot(0),
+            command: "nvim".into(),
+        },
+        BackendOp::CreateTab {
+            index: 1,
+            opts: TabOpts {
+                label: Some("server".into()),
+                cwd: None,
+                focus: false,
+            },
+        },
+        BackendOp::Run {
+            pane: PaneHandle::TabRoot(1),
+            command: "cargo run".into(),
         },
     ];
     assert_eq!(plan, expected);

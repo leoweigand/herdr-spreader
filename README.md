@@ -54,6 +54,7 @@ $ herdr-spreader apply
 - **Environment variables at every level** — set env vars for the whole workspace or scope them to a single pane.
 - **Startup commands with synchronization** — run a command in each pane, and optionally `wait_for` a pattern in its output (with a timeout) before moving on — handy for "don't run the tests until the dev server says it's ready."
 - **Explicit focus control** — mark exactly which pane should end up focused after the layout is built.
+- **Apply into the workspace you're already in** — `target: current` builds a layout's tabs into the current workspace instead of creating a new one, leaving its label, its existing tabs, and the pane you invoked it from alone. Useful for worktree workspaces from `herdr worktree create`, and for re-applying a layout without piling up duplicates.
 - **Runs as a herdr plugin or a standalone CLI** — invoke it from herdr's plugin menu, or run the binary directly against any config file.
 - **Strict config validation** — unknown YAML keys are rejected at parse time instead of being silently ignored, so typos in your config surface immediately.
 - **Dry-run mode** — `--dry-run` prints the operations that *would* be performed (workspace create, tab create, pane split, run, wait…) as a human-readable plan, without invoking `herdr` or touching your session. Useful for previewing a layout before applying it, or for sanity-checking a config you just edited.
@@ -120,11 +121,12 @@ A layout file has four levels: the **file** (top level), **workspaces**, **tabs*
 
 | Key | Type | Description |
 |---|---|---|
-| `name` | string (required) | Label for the created workspace. |
+| `name` | string (required) | Label for the created workspace. With `target: current` nothing is created, so the name is only used to identify the layout in messages and dry-run output. |
 | `root` | path | Base working directory for this workspace. Supports `~`. If omitted, defaults to the directory you invoked `herdr-spreader` from (or, when run as a plugin, the workspace/pane you invoked it in — not the plugin's own install directory). |
-| `env` | map of string→string | Environment variables applied to the workspace's root pane. |
+| `env` | map of string→string | Environment variables applied to the workspace's root pane — the root pane of its first tab when `target: current`. |
 | `tabs` | list of [Tab](#tab) | Tabs to create, in order. |
 | `focus` | boolean | Whether this workspace should be focused after creation. When `true`, the workspace is created with `--focus` (or the workspace's marked pane receives focus via `--focus` on its split/tab operation). Default: `false`. If no workspace or pane has `focus: true`, the user's current focus is preserved. |
+| `target` | `new` \| `current` | Where this workspace's tabs are built. `new` creates a workspace labelled `name`; `current` builds them into the workspace you invoked `apply` from — see [Applying into the current workspace](#applying-into-the-current-workspace). Default: `new`. |
 
 ### Tab
 
@@ -153,11 +155,38 @@ Setting `wait_for` on a pane with no `command` is a configuration error and `app
 
 Paths compose top-down: `root` → tab `cwd` → pane `cwd`, each relative override layered on top of the last, with `..` left for the shell to resolve and `~` expanded against your home directory at every level. An absolute path at any level replaces everything above it.
 
+### Applying into the current workspace
+
+By default every workspace in the file is created fresh, which is what you want when the layout *is* the project. Set `target: current` on a workspace and its tabs are built into the workspace you ran `apply` from instead:
+
+```yaml
+workspaces:
+  - name: hub-dev
+    target: current
+    tabs:
+      - label: services
+        panes:
+          - command: pnpm dev
+          - split: down
+            command: pnpm api
+```
+
+Use this mode when the workspace already exists and matters. `herdr worktree create` makes a workspace bound to a git worktree, and that binding can't be attached to a workspace after the fact, so a layout that wants to live in a worktree workspace has to be applied into the one herdr already made. The same mode keeps repeated `apply` runs from piling up duplicate workspaces.
+
+Two things are deliberately left alone:
+
+- **The workspace label** — it's yours, usually the worktree name. Nothing is renamed.
+- **The tab and the pane you invoked from** — every tab in the file is created new, including the first, so a layout can never run its commands over the top of the shell (or the agent) that started it. No pre-existing pane is reused.
+
+The workspace is identified by `HERDR_WORKSPACE_ID`, which herdr sets in every pane it starts. Outside a herdr pane, the focused workspace reported by `herdr api snapshot` is used instead, and `apply` fails with a clear message if neither is available. `--dry-run` never resolves the id — it prints the plan without talking to herdr, so it works anywhere.
+
+Focus behaves as it does everywhere else: the pane marked `focus: true` receives `--focus` on the operation that creates it, and if nothing in the file is marked, your current focus is preserved.
+
 ## How it works
 
 `herdr-spreader` doesn't call any private herdr API — it drives the same `herdr` CLI you'd use by hand, repeating steps 1-5 below for each workspace in the file, in order. Focus is not deferred to a final step; instead, when a pane is marked `focus: true`, its creation operation (`workspace create`, `tab create`, or `pane split`) is called with `--focus`, so the intended pane naturally receives focus during layout building:
 
-1. `herdr workspace create` — creates the workspace and its first tab/pane (with `--focus` if the first pane or the workspace is marked for focus).
+1. `herdr workspace create` — creates the workspace and its first tab/pane (with `--focus` if the first pane or the workspace is marked for focus). Skipped entirely for a `target: current` workspace, which resolves the current workspace's id instead and creates its first tab like any other.
 2. For each subsequent tab, `herdr tab create` — creates a new tab (with `--focus` if the first pane in that tab is marked).
 3. For each pane after the first in a tab, `herdr pane split` — splits off a new pane in the requested direction (with `--focus` if that pane is marked).
 4. `herdr pane run` — runs the configured command in each pane. A tab's or workspace's first pane can't be created with a working directory or environment variables the way split panes can, so `herdr-spreader` prefixes the command with `cd <dir> && export KEY=VAL && ...` for those panes.

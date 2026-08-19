@@ -30,7 +30,8 @@ fn main() -> anyhow::Result<()> {
 
             let bin = CliBackend::resolve_bin(&env);
             let socket_path = env.get("HERDR_SOCKET_PATH").map(PathBuf::from);
-            let mut backend = CliBackend::new(bin, socket_path);
+            let mut backend = CliBackend::new(bin, socket_path)
+                .with_current_workspace_id(env.get("HERDR_WORKSPACE_ID").map(String::as_str));
 
             let cwd = match env
                 .get("HERDR_PANE_ID")

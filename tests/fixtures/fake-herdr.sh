@@ -35,12 +35,33 @@ JSON
   tab)
     case "$2" in
       create)
-        cat <<'JSON'
-{"result":{"type":"tab_created","tab":{"tab_id":"wA:t2"},"root_pane":{"pane_id":"wA:p2"}}}
+        # Hand out a fresh tab/pane number per `tab create` call, in the
+        # workspace the call names, so a layout with several tabs (as a
+        # `target: current` layout always has) gets distinguishable ids.
+        ws=wA
+        while [ $# -gt 0 ]; do
+          if [ "$1" = "--workspace" ]; then
+            ws="$2"
+            break
+          fi
+          shift
+        done
+        n=$(($(grep -c '^tab create' "$FAKE_HERDR_LOG" 2>/dev/null || echo 1) + 1))
+        cat <<JSON
+{"result":{"type":"tab_created","tab":{"tab_id":"$ws:t$n"},"root_pane":{"pane_id":"$ws:p$n"}}}
 JSON
         ;;
       rename)
         # rename_tab discards stdout; nothing to emit.
+        ;;
+    esac
+    ;;
+  api)
+    case "$2" in
+      snapshot)
+        cat <<'JSON'
+{"id":"cli:api:snapshot","result":{"type":"snapshot","snapshot":{"focused_workspace_id":"wA","focused_tab_id":"wA:t1","focused_pane_id":"wA:p1","workspaces":[],"tabs":[],"panes":[],"agents":[],"layouts":[],"protocol":20,"version":"0.8.0"}}}
+JSON
         ;;
     esac
     ;;

@@ -60,6 +60,14 @@ pub trait HerdrBackend {
     /// Returns [`BackendError`] if the underlying command fails.
     fn create_workspace(&mut self, opts: &WorkspaceOpts) -> Result<WorkspaceCreated, BackendError>;
 
+    /// Resolve the id of the workspace `apply` was invoked from, for layouts
+    /// that build into it instead of creating a new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if no current workspace can be determined.
+    fn current_workspace(&mut self) -> Result<String, BackendError>;
+
     /// Rename an existing tab.
     ///
     /// # Errors
